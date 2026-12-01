@@ -18,14 +18,14 @@ import java.util.Set;
  */
 public class ConversionServiceFactoryBean implements FactoryBean<ConversionService>, InitializingBean {
 
-	private Set<?> converters;
+	private Set<?> converters; // StringToLocalDateConverter
 
 	private GenericConversionService conversionService;
 
 	@Override
 	public void afterPropertiesSet() throws Exception {
-		conversionService = new DefaultConversionService();
-		registerConverters(converters, conversionService);
+		conversionService = new DefaultConversionService(); // StringToNumberConverterFactory
+		registerConverters(converters, conversionService); // StringToLocalDateConverter + StringToNumberConverterFactory
 	}
 
 	private void registerConverters(Set<?> converters, ConverterRegistry registry) {
