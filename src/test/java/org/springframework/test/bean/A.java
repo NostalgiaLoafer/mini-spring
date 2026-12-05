@@ -8,6 +8,8 @@ public class A {
 
 	private B b;
 
+	private String brand;
+
 	public void func(){}
 
 	public B getB() {
@@ -16,5 +18,13 @@ public class A {
 
 	public void setB(B b) {
 		this.b = b;
+	}
+
+	public String getBrand() {
+		return brand;
+	}
+
+	public void setBrand(String brand) {
+		this.brand = brand;
 	}
 }

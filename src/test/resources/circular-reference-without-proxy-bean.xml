@@ -9,10 +9,12 @@
 
     <bean id="a" class="org.springframework.test.bean.A">
         <property name="b" ref="b"/>
+        <property name="brand" value="aaaa"/>
     </bean>
 
     <bean id="b" class="org.springframework.test.bean.B">
         <property name="a" ref="a"/>
+        <property name="brand" value="bbbb"/>
     </bean>
 
 </beans>
