@@ -476,10 +476,15 @@ bean = initializeBean(beanName, bean, beanDefinition);
 // 7. 注册销毁回调
 registerDisposableBeanIfNecessary(beanName, bean, beanDefinition);
 
-// 8. 收敛到一级缓存（可能取回提前创建的代理对象）
+// 8. 收敛到一级缓存
 Object exposedObject = bean;
 if (beanDefinition.isSingleton()) {
-    exposedObject = getSingleton(beanName);
+    //只查一级、二级缓存，不访问三级缓存
+    Object earlySingletonReference = getSingleton(beanName, false);
+    if (earlySingletonReference != null) {
+        //二级缓存有值说明存在循环依赖，保持一级、二级缓存中的 Bean 一致
+        exposedObject = earlySingletonReference;
+    }
     addSingleton(beanName, exposedObject);
 }
 return exposedObject;
@@ -496,7 +501,7 @@ return exposedObject;
 | 5 | XML 属性填充 | `applyPropertyValues` | 处理 `BeanReference` 与类型转换 |
 | 6 | 初始化 | `initializeBean` | Aware → 前置 BPP → init → 后置 BPP |
 | 7 | 销毁注册 | `registerDisposableBeanIfNecessary` | 仅单例 |
-| 8 | 缓存收敛 | `getSingleton` + `addSingleton` | 取回可能已生成的代理对象 |
+| 8 | 缓存收敛 | `getSingleton(beanName, false)` + `addSingleton` | 仅当存在循环依赖时，取回二级缓存中的早期引用 |
 
 ```mermaid
 flowchart TD
@@ -848,11 +853,17 @@ sequenceDiagram
 | 三级 | `singletonFactories` | `ObjectFactory`，按需生成早期引用 |
 
 ```java
+@Override
 public Object getSingleton(String beanName) {
+    return getSingleton(beanName, true);
+}
+
+public Object getSingleton(String beanName, boolean allowEarlyReference) {
     Object singletonObject = singletonObjects.get(beanName);
     if (singletonObject == null) {
         singletonObject = earlySingletonObjects.get(beanName);
-        if (singletonObject == null) {
+        //不是所有的getSingleton()都要去三级缓存里面查！
+        if (singletonObject == null && allowEarlyReference) {
             ObjectFactory<?> singletonFactory = singletonFactories.get(beanName);
             if (singletonFactory != null) {
                 singletonObject = singletonFactory.getObject();
@@ -865,6 +876,15 @@ public Object getSingleton(String beanName) {
 }
 ```
 
+两个重载的职责不同：
+
+| 方法 | 调用场景 | 是否访问三级缓存 | 作用 |
+| --- | --- | --- | --- |
+| `getSingleton(name)` | `getBean` 查找依赖 | 是（`allowEarlyReference=true`） | 按需调用 `getEarlyBeanReference` 生成早期引用，解决循环依赖 |
+| `getSingleton(name, false)` | `doCreateBean` 收尾 | 否 | 只查一级、二级缓存，取回已存在的早期引用，避免重复创建代理 |
+
+> `allowEarlyReference` 与收尾阶段的 `earlySingletonReference` 判断来自 commit `47c228bf`、`1c2b439c`，用于修复“无循环依赖时代理对象被重复创建”的问题。
+
 ### 11.2 无代理场景
 
 以 `A ↔ B` 为例（对应 `circular-reference-without-proxy-bean.xml`）：
@@ -873,9 +893,9 @@ public Object getSingleton(String beanName) {
 2. 填充 A 的 `b` 属性 → `getBean("b")`；
 3. 创建 B：实例化 → 把 B 的 `ObjectFactory` 放入三级缓存；
 4. 填充 B 的 `a` 属性 → `getBean("a")`；
-5. `getSingleton("a")` 命中三级缓存 → 调用 `getEarlyBeanReference`（此时没有 AOP 处理器，返回原始 A）→ 放入二级缓存；
+5. `getSingleton("a", true)` 命中三级缓存 → 调用 `getEarlyBeanReference`（此时没有 AOP 处理器，返回原始 A）→ 放入二级缓存；
 6. B 拿到 A 的早期引用并完成初始化 → 放入一级缓存；
-7. 回到 A，填充完成 → 初始化 → 放入一级缓存。
+7. 回到 A，填充完成 → 初始化 → 收尾时 `getSingleton("a", false)` 命中二级缓存，沿用早期引用并放入一级缓存。
 
 由于没有代理，早期引用和最终对象是同一个实例，`b.getA() == a` 成立。
 
@@ -885,14 +905,14 @@ public Object getSingleton(String beanName) {
 
 1. 创建 A → 三级缓存；
 2. 填充 A 的 `b` → 创建 B；
-3. 填充 B 的 `a` → `getSingleton("a")` 命中三级缓存；
+3. 填充 B 的 `a` → `getSingleton("a", true)` 命中三级缓存；
 4. 调用 `DefaultAdvisorAutoProxyCreator#getEarlyBeanReference`：
    - 记录 `earlyProxyReferences.add("a")`；
    - **立即创建 A 的代理对象**并返回；
 5. 代理对象进入二级缓存，B 的 `a` 字段拿到的是代理；
 6. B 完成 → 一级缓存；
 7. 回到 A，执行 `postProcessAfterInitialization` 时发现 `earlyProxyReferences` 已包含 `"a"`，**不再重复代理**；
-8. `doCreateBean` 末尾 `getSingleton("a")` 从二级缓存取回代理对象，再 `addSingleton` 放入一级缓存。
+8. `doCreateBean` 末尾 `getSingleton("a", false)` 命中二级缓存，取回早期代理，再 `addSingleton` 放入一级缓存。
 
 最终容器返回的 A 与 B 持有的 A 都是同一个代理对象，代理内部 `TargetSource` 指向原始 A，后续属性填充对原始 A 可见。
 
@@ -907,7 +927,7 @@ sequenceDiagram
     A->>Cache: addSingletonFactory("a")
     A->>B: 填充属性 b → getBean("b")
     B->>Cache: addSingletonFactory("b")
-    B->>Cache: getSingleton("a")
+    B->>Cache: getSingleton("a", true)
     Cache->>AOP: getEarlyBeanReference(a)
     AOP->>AOP: earlyProxyReferences.add("a")
     AOP-->>Cache: 返回 A 的代理
@@ -915,11 +935,33 @@ sequenceDiagram
     B-->>A: b 创建完成
     A->>AOP: postProcessAfterInitialization(a)
     AOP-->>A: 已提前代理，跳过
-    A->>Ctx: getSingleton("a") → 代理
+    A->>Ctx: getSingleton("a", false) → 代理
     A->>Ctx: addSingleton("a", 代理)
 ```
 
-> 关键设计：**代理必须在“早期暴露”阶段就确定**，否则 B 会持有原始对象，而容器最终返回代理对象，两者不一致。`earlyProxyReferences` 就是用来保证“代理只创建一次”的开关。
+> 关键设计：**代理必须在“早期暴露”阶段就确定**，否则 B 会持有原始对象，而容器最终返回代理对象，两者不一致。`earlyProxyReferences` 保证初始化后置处理不会重复代理，`getSingleton(name, false)` 保证收尾阶段不会触发新的早期引用。
+
+### 11.4 无循环依赖的代理：只创建一个代理
+
+修复前，`doCreateBean` 收尾统一调用 `getSingleton(beanName)`（`allowEarlyReference=true`）。即使不存在循环依赖，也会命中三级缓存，通过 `getEarlyBeanReference` 再创建一次代理；这个后创建的代理最终覆盖了 `postProcessAfterInitialization` 已生成的代理，造成重复创建。
+
+修复后，收尾调用改为 `getSingleton(beanName, false)`，只查一级、二级缓存：
+
+| 场景 | 二级缓存 | 收尾处理 | 结果 |
+| --- | --- | --- | --- |
+| 无循环依赖、无代理 | 空 | 保留 `initializeBean` 返回的原始 Bean | 一个对象 |
+| 无循环依赖、有代理 | 空 | 保留 `postProcessAfterInitialization` 创建的代理 | **只创建一个代理** |
+| 有循环依赖、无代理 | 原始 Bean | 使用二级缓存中的早期引用 | 与 B 持有的引用相同 |
+| 有循环依赖、有代理 | 早期代理 | 使用二级缓存中的早期代理 | 与 B 持有的引用相同，一级/二级缓存一致 |
+
+四种场景对应 [`CircularReferenceWIthProxyBeanTest2`](../src/test/java/org/springframework/test/ioc/CircularReferenceWIthProxyBeanTest2.java) 的四个测试方法：
+
+| 测试 | 场景 | 配置 |
+| --- | --- | --- |
+| `test1` | 无循环依赖、无代理 | `spring.xml` 中的 `helloService` |
+| `test2` | 无循环依赖、有代理 | `circular-reference-with-proxy-bean-2.xml` 中的 `c` |
+| `test3` | 有循环依赖、无代理 | `circular-reference-without-proxy-bean.xml` |
+| `test4` | 有循环依赖、有代理 | `circular-reference-with-proxy-bean.xml` |
 
 ---
 
@@ -973,7 +1015,7 @@ if (conversionService != null && conversionService.canConvert(sourceType, target
 
 ## 14. 完整生命周期回调顺序表
 
-以“普通单例 + XML 属性 + 初始化方法 + AOP 代理”为例，完整顺序如下：
+以“普通单例 + `@Value`/`@Autowired` + 初始化方法 + AOP 代理”为例，完整顺序如下：
 
 | 顺序 | 阶段 | 回调/动作 | 说明 |
 | --- | --- | --- | --- |
@@ -993,6 +1035,36 @@ if (conversionService != null && conversionService.canConvert(sourceType, target
 | 14 | 容器关闭 | `DisposableBean#destroy` / `destroy-method` | 仅单例 |
 
 > 注意：第 7 步 `BeanFactoryAware` 早于第 8 步的 BPP 前置处理；`ApplicationContextAware` 则是在 BPP 前置处理中完成的。
+
+### 14.1 示例：@Component + @Value + @Autowired + 初始化方法 + AOP 代理
+
+本示例通过 `component-scan` 扫描 `@Component` 注册 Bean，对应的测试方法、配置和 Bean 分别是：
+
+- 测试：[`AutoProxyTest#testBeanLifecycleWithAnnotationAndAop()`](../src/test/java/org/springframework/test/aop/AutoProxyTest.java)
+- 配置：[`bean-lifecycle-with-annotation-and-aop.xml`](../src/test/resources/bean-lifecycle-with-annotation-and-aop.xml)
+- Bean：[`AnnotatedProxyBean`](../src/test/java/org/springframework/test/bean/AnnotatedProxyBean.java)
+
+**该示例的实际回调顺序：**
+
+| 顺序 | 动作 | 说明 |
+| --- | --- | --- |
+| 1 | `refreshBeanFactory()` | 扫描到 `annotatedProxyBean`、`car`、`person`，并注册 `AutowiredAnnotationBeanPostProcessor` 定义 |
+| 2 | `PropertyPlaceholderConfigurer` | 将 `${brand}` 替换为 `lamborghini`，并注册 `@Value` 使用的 `StringValueResolver` |
+| 3 | 注册 BPP | `ApplicationContextAwareProcessor`、`DefaultAdvisorAutoProxyCreator`、`AutowiredAnnotationBeanPostProcessor` |
+| 4 | `preInstantiateSingletons()` | 触发 `getBean("annotatedProxyBean")` |
+| 5 | 实例化 | 无参构造创建原始对象 |
+| 6 | 提前暴露 | 原始对象的 `ObjectFactory` 进入三级缓存 |
+| 7 | `postProcessAfterInstantiation` | 默认返回 true，继续属性填充 |
+| 8 | `postProcessPropertyValues` | `@Value` 注入 `brand=lamborghini`；`@Autowired` 触发 `getBean(Car.class)` 创建并注入 `car` |
+| 9 | `applyPropertyValues` | 本示例没有 XML 属性，直接进入初始化 |
+| 10 | `postProcessBeforeInitialization` | `ApplicationContextAwareProcessor` 未命中；`DefaultAdvisorAutoProxyCreator` 无操作；`AutowiredAnnotationBeanPostProcessor` 返回 null 终止前置链 |
+| 11 | `afterPropertiesSet` | `initialized=true` |
+| 12 | `postProcessAfterInitialization` | `DefaultAdvisorAutoProxyCreator` 命中切点，通过 `ProxyFactory` 创建 CGLIB 代理 |
+| 13 | 缓存收敛 | `getSingleton("annotatedProxyBean", false)` 只查一级、二级缓存；无循环依赖时二级缓存为空，保留步骤 12 的代理并写入一级缓存 |
+| 14 | `finishRefresh()` | 发布 `ContextRefreshedEvent`，容器启动完成 |
+| 15 | 调用 `work()` | 拦截链先执行 `RecordingBeforeAdvice#before`，再执行目标方法 |
+
+> 说明：本示例不存在循环依赖，收尾阶段不会访问三级缓存，因此不会重复创建代理；容器最终返回的就是步骤 12 中 `postProcessAfterInitialization` 创建的代理。
 
 ---
 
